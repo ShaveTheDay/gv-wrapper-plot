@@ -1,0 +1,39 @@
+[project]
+name = "gv-wrapper-plot"
+version = "0.1.0"
+description = "GVPlot: a GeoViews wrapper for plotting GeoDataFrames"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+# Floors are the oldest supported stack (GeoViews 1.14.1 with HoloViews 1.19.1
+# and the compiled libraries Pyodide 0.27.7 ships), not today's releases.
+# uv.lock pins current releases.
+dependencies = [
+    "bokeh>=3.6.0",
+    "colorcet>=3.1.0",
+    "geopandas>=1.0.1",
+    "geoviews>=1.14.1",
+    "holoviews>=1.19.1",
+    "numpy>=2.0.2",
+    "pandas>=2.2.3",
+    "panel>=1.5",
+    "param>=2.3.1",
+]
+
+[dependency-groups]
+dev = [
+    "ruff",
+]
+
+# Not an installable package: uv only builds the environment.
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
