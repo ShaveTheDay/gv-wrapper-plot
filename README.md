@@ -5,6 +5,8 @@ a GeoDataFrame into an interactive map. It draws points, lines and polygons on
 a tile basemap, optionally split by a category column, with hover tooltips and
 tap popups.
 
+Co-authored with Anthropic's Claude.
+
 ## Requirements
 
 - Python 3.11 or newer
