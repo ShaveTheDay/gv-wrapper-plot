@@ -71,12 +71,51 @@ In a notebook, make `plot.to_overlay()` the last line of a cell instead.
 | `reset()` | Nothing. Returns the options to their defaults |
 
 A category column has the pandas `category` type, or holds text with at most 20
-different values.
+different values. A column with no values is never picked automatically, but you
+can still name it.
+
+To group numbers into ranges, use `pd.cut`. The legend has one entry per range,
+in order:
+
+```python
+gdf["band"] = pd.cut(gdf["val"], [0, 10, 20, 30])
+plot = GVPlot(geodataframe=gdf)
+plot.to_category_overlay("band")  # (0, 10], (10, 20], (20, 30]
+```
 
 The main options are `hover`, `popup`, `kdims`, `vdims`, `tile_url`,
 `point_opts`, `line_opts`, `polygon_opts` and `overlay_opts`. The four `_opts`
 dictionaries are passed on to GeoViews and HoloViews. The docstrings in
 `src/gvplot.py` describe every option.
+
+## Choosing what tooltips show
+
+Tooltips and popups show every column unless you set `vdims`:
+
+| Setting | Tooltips and popups show |
+|---|---|
+| `vdims=None` (the default) | Every column, except the geometry, `Shape_Length` and `Shape_Area` |
+| `vdims=["name", ("val", "Value")]` | Only these columns; `val` is labelled "Value" |
+| `vdims=[]` | Nothing: no tooltips and no popups |
+
+With `vdims=[]`, hover stays only where you ask for it: `"hover"` or a hover
+tool in a `tools` list, or tooltips that name no column, such as `$x`.
+
+You can write your own tooltips with `hover_tooltips` in `point_opts`,
+`line_opts` or `polygon_opts`:
+
+```python
+plot = GVPlot(
+    geodataframe=gdf,
+    vdims=["name", "val"],
+    point_opts={"hover_tooltips": [("Value", "@{val}{0.0}")]},
+)
+```
+
+If `vdims` is set, your tooltips are kept when every column they name with `@`
+is in `vdims`. They can use some of the columns, any order, number formats or
+HTML. If they name any other column, a warning lists it, and the tooltips are
+replaced by ones made from `vdims` (or removed for `vdims=[]`).
 
 ## Popups
 
@@ -102,8 +141,10 @@ and no template it is visible.
   and polygons, and lines or polygons wholly beyond about 85 degrees north or
   south.
 - **Missing category values** are drawn under a last legend entry, `(missing)`.
-- **Lists, dicts, decimals, durations and other objects** in a column are shown
-  as text in tooltips and popups.
+- **Durations and intervals** are shown as text in tooltips and popups, for
+  example `0 days 00:01:30` and `(0, 10]`.
+- **Lists, dicts, decimals and other objects** in a column are also shown as
+  text.
 - **Columns called `Longitude` or `Latitude`** are ordinary attribute columns.
   Positions always come from the geometry.
 - **Column names** must be non-empty text, all different, and not equal to a
@@ -126,7 +167,8 @@ Each entry of a line's `xs` and `ys` is a plain list `[x0, x1]`, not a NumPy
 array. A hook that does arithmetic on an entry needs `np.asarray(...)` around it.
 
 Some settings in `line_opts` use the slower route, such as your own `HoverTool`
-object, or a colour or line style taken from the data.
+object, a colour or line style taken from the data, or tooltips with a number
+format or HTML. Plain tooltips such as `[("Name", "@{name}")]` stay fast.
 
 ## Two maps on one page
 
