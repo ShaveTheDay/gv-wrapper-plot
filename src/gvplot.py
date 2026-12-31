@@ -43,6 +43,7 @@ from holoviews.plotting.bokeh.styles import validate as _validate_style
 
 _MIN_HOLOVIEWS_VERSION: tuple[int, int] = (1, 19)
 
+
 def _parse_major_minor(version: str) -> tuple[int, int] | None:
     """Extract ``(major, minor)`` from a version string.
 
@@ -91,6 +92,7 @@ def _check_holoviews_version(version: str) -> None:
 _check_holoviews_version(hv.__version__)
 
 gv.extension("bokeh", inline=True)
+
 
 class GVPlot(param.Parameterized):
     """Wraps GeoViews with a convenient, typed API for spatial data visualisation.
@@ -313,6 +315,9 @@ class GVPlot(param.Parameterized):
     _POINT_TYPES: frozenset = frozenset({"Point", "MultiPoint"})
     _LINE_TYPES: frozenset = frozenset({"LineString", "MultiLineString"})
     _POLYGON_TYPES: frozenset = frozenset({"Polygon", "MultiPolygon"})
+    _MULTIPART_TYPES: frozenset = frozenset(
+        {"MultiPoint", "MultiLineString", "MultiPolygon"}
+    )
 
     # Label of the element that holds the rows whose category value is
     # missing (review finding R-06).
@@ -602,7 +607,9 @@ class GVPlot(param.Parameterized):
         The one filter behind the ``points``, ``lines`` and ``polygons``
         properties and ``_geometry_subsets``: rows whose geometry type is in
         *geom_types* are kept, multipart geometries are split into their
-        parts, and the index is renumbered from zero.
+        parts, and the index is renumbered from zero. When no kept row is
+        multipart, ``explode`` is skipped; the geometry column is then moved
+        to the end here, where ``explode`` would have put it.
 
         Parameters
         ----------
@@ -620,11 +627,16 @@ class GVPlot(param.Parameterized):
         """
         if geom_type is None:
             geom_type = frame.geom_type
-        return (
-            frame.loc[geom_type.isin(geom_types)]
-            .explode(index_parts=False)
-            .reset_index(drop=True)
-        )
+        kept = geom_type.isin(geom_types)
+        rows = frame.loc[kept]
+        if geom_type[kept].isin(GVPlot._MULTIPART_TYPES).any():
+            rows = rows.explode(index_parts=False)
+        else:
+            is_geometry = rows.columns == rows.geometry.name
+            rows = rows.iloc[
+                :, [*np.flatnonzero(~is_geometry), *np.flatnonzero(is_geometry)]
+            ]
+        return rows.reset_index(drop=True)
 
     def _geometry_subsets(
         self, frame: gpd.GeoDataFrame | None = None
@@ -2049,7 +2061,7 @@ class GVPlot(param.Parameterized):
         HoloViews itself produces, far more slowly, when a line element
         has a hover tool. Hover and tap then report the segment under the
         pointer, as they always did, and the popup's row lookup
-        (``_source_df_for_element``) applies unchanged because the rows
+        (``_build_popup_callback``) applies unchanged because the rows
         are the same rows.
 
         ``GVPlot`` attaches the hook with ``functools.partial``, first
@@ -2124,8 +2136,10 @@ class GVPlot(param.Parameterized):
             first = np.flatnonzero(starts_segment)
             per_line = np.maximum(lengths - 1, 0)
             cut = {
-                "xs": list(np.stack([all_x[first], all_x[first + 1]], axis=1)),
-                "ys": list(np.stack([all_y[first], all_y[first + 1]], axis=1)),
+                # Plain lists: Bokeh writes a small array for each segment
+                # with a header several times the size of its two numbers.
+                "xs": np.stack([all_x[first], all_x[first + 1]], axis=1).tolist(),
+                "ys": np.stack([all_y[first], all_y[first + 1]], axis=1).tolist(),
             }
             values = GVPlot._line_column_values(
                 element.data, [vd.name for vd in element.vdims] if columns else [], rows
@@ -2442,47 +2456,67 @@ class GVPlot(param.Parameterized):
             return False
         return not element.interface.isunique(element, color_dim, per_geom=True)
 
-    def _source_df_for_element(self, element) -> pd.DataFrame:
-        """Return the source DataFrame for an element, aligned to Bokeh CDS rows.
+    def _source_df_for_element(self, element) -> tuple[pd.DataFrame, np.ndarray | None]:
+        """Return the popup's table for an element, and how to look rows up.
 
-        Drops geometry-dtype columns and ``_EXCLUDED_TOOLTIP_COLS`` from the
-        element's backing GeoDataFrame. For a ``gv.Path`` element whose
-        rendered data source will have one row per line segment (see
-        ``_path_data_is_split``), each row is then repeated by its segment
-        count (``vertex_count - 1``, or more for a line the map projection
-        cuts: see ``_drawn_segments_per_line``). ``Selection1D`` reports the
-        segment-level index on tap, as hover does; the repetition keeps the
-        positional lookups of the popup callback aligned with it, so a
-        tapped segment shows the row of the line it belongs to. Points and
-        Polygons are not split, so the plain drop + reset path is sufficient.
+        The table has one row per row of the element, without the
+        geometry-dtype columns and ``_EXCLUDED_TOOLTIP_COLS``.
+
+        ``Selection1D`` reports the position of the tapped row in the drawn
+        data. For points and polygons, and for lines drawn one row per line,
+        that is the row of the table. A ``gv.Path`` element is usually drawn
+        one row per line segment (see ``_path_data_is_split``); the running
+        total of segments then says which line a tapped segment belongs to
+        (see ``_build_popup_callback``). The table itself is not repeated
+        per segment, which for long lines would take far more memory.
 
         Nothing is drawn here: whether the data is split is worked out from
         the element's options (review finding R-04).
+
+        Parameters
+        ----------
+        element : gv.Element
+            A geometry element with its options already applied.
+
+        Returns
+        -------
+        tuple
+            ``(table, segment_ends)``. ``segment_ends[i]`` is the number of
+            segments drawn for lines 0 to *i* together; it is ``None`` when
+            the drawn data has one row per table row.
         """
         gdf = element.data
         excluded = self._EXCLUDED_TOOLTIP_COLS | frozenset(
             c for c in gdf.columns if gdf[c].dtype.name == "geometry"
         )
         df = gdf.drop(columns=[c for c in gdf.columns if c in excluded])
+        df = df.reset_index(drop=True)
         if isinstance(element, gv.Path) and self._path_data_is_split(element):
             segments_per_row = self._drawn_segments_per_line(element)
             if (segments_per_row != 1).any():
-                df = df.iloc[np.repeat(np.arange(len(df)), segments_per_row)]
-        return df.reset_index(drop=True)
+                return df, np.cumsum(segments_per_row)
+        return df, None
 
     def _drawn_segments_per_line(self, element) -> np.ndarray:
         """Return how many data-source rows each line of a ``gv.Path`` gets.
 
         Normally a line is drawn as it is and gets one row per segment:
-        ``vertex_count - 1``. A line that leaves the area the map
-        projection can show is cut there by GeoViews into several pieces,
-        which HoloViews joins with a gap, and the gap counts as two more
-        rows (review finding R-25). For the lines whose bounds reach the
-        limits of the default projection (``_MAP_LATITUDE_REACH``,
-        ``_MAP_LONGITUDE_REACH``) the count is therefore taken from the
-        geometry GeoViews' own projection step returns. Nothing is drawn.
-        When the caller set their own ``projection`` option every line is
-        counted that way, because its limits are not known here.
+        ``vertex_count - 1``. Three kinds of line do not:
+
+        - A line that leaves the area the map projection can show is cut
+          there by GeoViews into several pieces, which HoloViews joins with
+          a gap, and the gap counts as two more rows (review finding R-25).
+          These are the lines whose bounds reach the limits of the default
+          projection (``_MAP_LATITUDE_REACH``, ``_MAP_LONGITUDE_REACH``).
+        - A line with a very long segment, straight in longitude and
+          latitude but curved on the map, is given extra points along the
+          curve (see ``_bends_on_the_map``).
+        - A line whose points are all the same is left out, so it gets none.
+
+        For the first two the count is taken from the geometry GeoViews' own
+        projection step returns. Nothing is drawn. When the caller set
+        their own ``projection`` option every line is counted that way,
+        because its limits and curves are not known here.
 
         Parameters
         ----------
@@ -2507,9 +2541,6 @@ class GVPlot(param.Parameterized):
         )
         if projection is ccrs.GOOGLE_MERCATOR:
             lat, lon = self._MAP_LATITUDE_REACH, self._MAP_LONGITUDE_REACH
-            min_x, min_y, max_x, max_y = geometry.total_bounds
-            if min_x > -lon and max_x < lon and min_y > -lat and max_y < lat:
-                return segments
             bounds = geometry.bounds
             beyond = (
                 (bounds["minx"] <= -lon)
@@ -2517,7 +2548,13 @@ class GVPlot(param.Parameterized):
                 | (bounds["miny"] <= -lat)
                 | (bounds["maxy"] >= lat)
             ).to_numpy()
-            rows = np.flatnonzero(beyond)
+            no_length = (
+                (bounds["minx"] == bounds["maxx"]) & (bounds["miny"] == bounds["maxy"])
+            ).to_numpy()
+            segments[no_length] = 0
+            rows = np.flatnonzero(
+                (beyond | self._bends_on_the_map(geometry)) & ~no_length
+            )
         else:
             rows = np.arange(len(segments))
         if not len(rows):
@@ -2538,7 +2575,59 @@ class GVPlot(param.Parameterized):
             segments[row] = max(int(shapely.count_coordinates(geom)) + parts - 2, 0)
         return segments
 
-    def _build_popup_callback(self, source_df: pd.DataFrame):
+    @staticmethod
+    def _bends_on_the_map(geometry: gpd.GeoSeries) -> np.ndarray:
+        """Say which lines may be given extra points by the default projection.
+
+        A segment is straight in longitude and latitude, so on the Web
+        Mercator map it is a curve. cartopy adds points to a segment when
+        the curve's midpoint lies too far from the straight line between
+        its ends: further than the projection's ``threshold`` (about 56 km
+        on the map), or somewhat less when that midpoint is nearer to one
+        end. The segments found here are those beyond a *quarter* of the
+        threshold, so that none is missed; a line named without need is
+        only counted the slower way.
+
+        The size of segment this takes depends on where it is: for a
+        diagonal one about 32 degrees from the equator, 15 from latitude
+        40 and 8 from latitude 70. Horizontal and vertical segments stay
+        straight on the map.
+
+        Parameters
+        ----------
+        geometry : geopandas.GeoSeries
+            Lines in longitude/latitude.
+
+        Returns
+        -------
+        numpy.ndarray
+            One boolean per line.
+        """
+        coords, line = shapely.get_coordinates(geometry.array, return_index=True)
+        radius = ccrs.GOOGLE_MERCATOR.x_limits[1] / np.pi
+        lon, lat = np.radians(coords).T
+
+        def _northing(latitude: np.ndarray) -> np.ndarray:
+            return radius * np.log(np.tan(np.pi / 4 + latitude / 2))
+
+        # Beyond the poles there is no northing; those lines reach the
+        # limits of the map and are found by their bounds.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            y = _northing(lat)
+            dx, dy = radius * np.diff(lon), np.diff(y)
+            # The midpoint's easting is exactly halfway, so only its
+            # northing is off the straight line.
+            off = _northing((lat[1:] + lat[:-1]) / 2) - (y[1:] + y[:-1]) / 2
+            limit = ccrs.GOOGLE_MERCATOR.threshold / 4
+            bent = np.abs(dx * off) > limit * np.hypot(dx, dy)
+        bent &= line[1:] == line[:-1]
+        bends = np.zeros(len(geometry), dtype=bool)
+        bends[line[1:][bent]] = True
+        return bends
+
+    def _build_popup_callback(
+        self, source_df: pd.DataFrame, segment_ends: np.ndarray | None = None
+    ):
         """Build a Selection1D popup callback for the given source DataFrame.
 
         Column/label selection mirrors ``_build_default_tooltips`` exactly:
@@ -2550,6 +2639,10 @@ class GVPlot(param.Parameterized):
         source_df:
             Non-geometry DataFrame slice for the element (already stripped of
             excluded columns).
+        segment_ends:
+            For lines drawn one row per segment, the running total of
+            segments from ``_source_df_for_element``. ``None`` (default)
+            when a tapped position is itself a row of *source_df*.
 
         Returns
         -------
@@ -2595,6 +2688,9 @@ class GVPlot(param.Parameterized):
         def popup(index=None, **_kwargs) -> Div | None:
             if not index:
                 return None
+            if segment_ends is not None:
+                # The line of segment n is the first whose total exceeds n.
+                index = np.searchsorted(segment_ends, index, side="right")
             rows = source_df.iloc[index]
             if isinstance(rows, pd.Series):
                 rows = rows.to_frame().T
@@ -2662,16 +2758,20 @@ class GVPlot(param.Parameterized):
             user_opts = user_opts_by_type.get(type(e))
             if user_opts is None or not self._should_include_popup(user_opts):
                 continue
-            source_df = self._source_df_for_element(e)
+            source_df, segment_ends = self._source_df_for_element(e)
             if source_df.empty:
                 continue
-            callback = self._build_popup_callback(source_df)
+            callback = self._build_popup_callback(source_df, segment_ends)
             stream = hv.streams.Selection1D(source=e, popup=callback)
             e._gvw_popup_stream = stream
             self._popup_streams.append(stream)
 
     def _build_element_opts(
-        self, category: str | None = None, subsets: tuple | None = None
+        self,
+        geom_opts: tuple[dict, dict, dict],
+        fast_lines: bool,
+        category: str | None = None,
+        colours: tuple[dict, str] | None = None,
     ) -> list:
         """Build the opts list passed to ``.opts()``.
 
@@ -2680,6 +2780,11 @@ class GVPlot(param.Parameterized):
 
         Parameters
         ----------
+        geom_opts:
+            The caller's ``(point_opts, line_opts, polygon_opts)``, after
+            ``_reconcile_tooltips_with_vdims``.
+        fast_lines:
+            Whether the lines take the fast route (``_uses_fast_lines``).
         category:
             When provided as a column-name string, a single global
             ``dim().categorize()`` expression is built from
@@ -2689,10 +2794,8 @@ class GVPlot(param.Parameterized):
             first, then line, then polygon — so every category value gets a
             unique colour regardless of geometry type. A value that appears in
             multiple types always receives the same colour.
-        subsets:
-            The ``(points, lines, polygons)`` frames from
-            ``_geometry_subsets``, when the caller already has them; passed
-            on to ``_build_global_category_palette``.
+        colours:
+            The answer of ``_category_colours``; needed with *category*.
 
         Returns
         -------
@@ -2725,15 +2828,7 @@ class GVPlot(param.Parameterized):
         element, as a fixed colour, in ``_build``.
         """
         tooltips = self._build_default_tooltips()
-        point_opts = self._reconcile_tooltips_with_vdims(self.point_opts)
-        line_opts = self._reconcile_tooltips_with_vdims(self.line_opts)
-        polygon_opts = self._reconcile_tooltips_with_vdims(self.polygon_opts)
-
-        # The fast route for lines (R-23, ``_uses_fast_lines``): the line
-        # element carries no hover option, so HoloViews draws it one row
-        # per line, and ``_cut_lines_hook`` cuts the drawn lines into
-        # segments and adds the hover tool.
-        fast_lines = self._uses_fast_lines(line_opts)
+        point_opts, line_opts, polygon_opts = geom_opts
 
         def _geom_defaults(user_opts: dict, is_path: bool = False) -> dict:
             base = dict(self._GEOM_OPTS_DEFAULTS)
@@ -2833,9 +2928,7 @@ class GVPlot(param.Parameterized):
         line_category_colour = False
         if category is not None:
             col = category
-            if subsets is None:
-                subsets = self._geometry_subsets()
-            mapping, default_color = self._category_colours(col, subsets)
+            mapping, default_color = colours
             dim_expr = dim(col).categorize(categories=mapping, default=default_color)
             point_replaced = "color" in point_opts or (
                 "line_color" in point_opts and "fill_color" in point_opts
@@ -3008,7 +3101,17 @@ class GVPlot(param.Parameterized):
         elements = self._build_overlay_elements(
             category=col, categories=values, subsets=subsets
         )
-        element_opts = self._build_element_opts(category=col, subsets=subsets)
+        # Worked out once here and passed on. The three calls are made
+        # directly from this method so that the warning they may give names
+        # the line that called the public build method.
+        point_opts = self._reconcile_tooltips_with_vdims(self.point_opts)
+        line_opts = self._reconcile_tooltips_with_vdims(self.line_opts)
+        polygon_opts = self._reconcile_tooltips_with_vdims(self.polygon_opts)
+        fast_lines = self._uses_fast_lines(line_opts)
+        colours = None if col is None else self._category_colours(col, subsets)
+        element_opts = self._build_element_opts(
+            (point_opts, line_opts, polygon_opts), fast_lines, col, colours
+        )
         opts_map = {
             gv.Points: element_opts[0],
             gv.Path: element_opts[1],
@@ -3017,15 +3120,14 @@ class GVPlot(param.Parameterized):
         elements = [
             e.opts(opts_map[type(e)]) if type(e) in opts_map else e for e in elements
         ]
-        line_opts = self._reconcile_tooltips_with_vdims(self.line_opts)
         if (
             col is not None
-            and self._uses_fast_lines(line_opts)
+            and fast_lines
             and self._lines_take_category_colour(line_opts)
         ):
             # Fast route (R-23): each line element holds one category
             # value, so it takes that value's colour as a fixed colour.
-            mapping, default_color = self._category_colours(col, subsets)
+            mapping, default_color = colours
             elements = [
                 e.opts(color=self._category_colour_of(e, col, mapping, default_color))
                 if type(e) is gv.Path

@@ -122,6 +122,8 @@ of a line element after `GVPlot` returns it**. Give your own hooks in
 ```python
 element = element.opts(hooks=[*element.opts.get().kwargs["hooks"], my_hook])
 ```
+Each entry of a line's `xs` and `ys` is a plain list `[x0, x1]`, not a NumPy
+array. A hook that does arithmetic on an entry needs `np.asarray(...)` around it.
 
 Some settings in `line_opts` use the slower route, such as your own `HoverTool`
 object, or a colour or line style taken from the data.
