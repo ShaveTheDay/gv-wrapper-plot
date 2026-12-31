@@ -34,6 +34,7 @@ import geopandas as gpd
 import cartopy.crs as ccrs
 
 from typing import Any
+from collections.abc import Iterator
 from html import escape
 from geoviews import dim, opts
 from bokeh.models import Div, HoverTool
@@ -108,7 +109,14 @@ class GVPlot(param.Parameterized):
     vdims : list, optional
         Value dimensions passed to the GeoViews element. Defaults to ``None``,
         which causes GeoViews to treat all non-geometry columns as value
-        dimensions.
+        dimensions. Hover tooltips and the popup show these columns only. An
+        empty list means no tooltips and no popup, unless the caller asks for
+        hover themselves: ``'hover'`` or a hover tool in a ``tools`` list, or
+        ``hover_tooltips`` that name no column (such as ``$x``). A caller's
+        own ``hover_tooltips`` are kept when every column they name with
+        ``@`` is in ``vdims``; otherwise they are replaced, with a
+        ``UserWarning``. A colour swatch (``$color[hex]:name``) is not
+        checked.
     group : str
         Group label applied to the GeoViews element. Together with ``label``,
         forms HoloViews' two-level ``group.label`` naming hierarchy for element
@@ -174,8 +182,12 @@ class GVPlot(param.Parameterized):
       concerns the built-in category colours only: a colour expression of
       the caller's own is passed on as given, and its mapping and
       ``default`` decide how such rows look;
-    - values HoloViews cannot draw in ``object`` columns (lists, dicts,
-      decimals, durations, custom objects) are shown as text;
+    - values HoloViews cannot draw are shown as text: durations
+      (``0 days 00:01:30``) and intervals (``(0, 10]``, as ``pd.cut``
+      makes), and lists, dicts, decimals and custom objects in ``object``
+      columns. A ``pd.cut`` column can be the category;
+    - a column in which every value is missing is never picked as the
+      category by itself; it can still be named explicitly;
     - the geometry is always what is drawn. Columns called ``Longitude``
       or ``Latitude`` are ordinary attribute columns; for a frame that has
       one, the elements' key dimensions are named ``gvplot_lon`` and
@@ -227,7 +239,8 @@ class GVPlot(param.Parameterized):
         doc="Value dimensions for GeoViews elements. Accepts str, a 2-element tuple "
         "('name', 'label'), or hv.Dimension; gv.Dimension is the same class (GeoViews "
         "re-exports it from HoloViews). Defaults to None, which causes GeoViews to "
-        "treat all non-geometry columns as value dimensions.",
+        "treat all non-geometry columns as value dimensions. An empty list means no "
+        "hover tooltips and no popup.",
     )
 
     group = param.String(
@@ -499,6 +512,27 @@ class GVPlot(param.Parameterized):
         candidates = gdf.select_dtypes(include=["object", "string"]).columns
         return [col for col in candidates if self._is_string_series(gdf[col])]
 
+    def _candidate_category_columns(self) -> Iterator[str]:
+        """Yield the columns that can be picked as the category, best first.
+
+        The one rule behind ``category``, ``categories`` and
+        ``is_categorical``: first the ``dtype='category'`` columns, then the
+        string columns with at most 20 unique values. A column in which every
+        value is missing is skipped, because there is nothing to tell rows
+        apart by; in a frame with no rows at all nothing is skipped.
+        """
+        gdf = self.geodataframe
+        if gdf is None:
+            return
+        no_rows = len(gdf) == 0
+        for col, series in gdf.select_dtypes(include="category").items():
+            if no_rows or series.notna().any():
+                yield col
+        for col in self._string_columns(gdf):
+            count = gdf[col].nunique()
+            if count <= 20 and (no_rows or count > 0):
+                yield col
+
     @property
     def category(self) -> str | None:
         """Name of the active category column in geodataframe.
@@ -506,20 +540,15 @@ class GVPlot(param.Parameterized):
         Returns the pinned column if one has been set via the setter.
         Otherwise returns the first ``dtype='category'`` column, falling back
         to the first string column (``dtype='object'`` or ``pd.StringDtype``)
-        with at most 20 unique values.
+        with at most 20 unique values. A column in which every value is
+        missing is skipped; it can still be pinned or named explicitly.
         Returns ``None`` if geodataframe is ``None`` or no qualifying column exists.
         """
         if self.geodataframe is None:
             return None
         if self._category is not None:
             return self._category
-        cat_cols = list(self.geodataframe.select_dtypes(include="category").columns)
-        if cat_cols:
-            return cat_cols[0]
-        for col in self._string_columns(self.geodataframe):
-            if self.geodataframe[col].nunique() <= 20:
-                return col
-        return None
+        return next(self._candidate_category_columns(), None)
 
     @category.setter
     def category(self, value: str) -> None:
@@ -807,18 +836,37 @@ class GVPlot(param.Parameterized):
             return True
         return not isinstance(value, cls._DRAWABLE_VALUE_TYPES)
 
+    @staticmethod
+    def _is_duration_or_interval(
+        dtype: np.dtype | pd.api.extensions.ExtensionDtype,
+    ) -> bool:
+        """Say whether a column (or category) type holds durations or intervals."""
+        return isinstance(dtype, pd.IntervalDtype) or (
+            getattr(dtype, "kind", None) == "m"
+        )
+
     def _text_for_undrawable_values(
         self, frame: gpd.GeoDataFrame, geometry_name: str
     ) -> dict[str, pd.Series]:
         """Return replacement columns in which undrawable values are text.
 
-        Looks at the ``object`` columns the elements will be given (the
-        ``vdims`` columns when ``vdims`` is set, otherwise every column but
-        the geometry). A column holding values HoloViews cannot draw, which
-        today stops the drawing with an unclear error (review finding
-        R-17), is returned with each such value replaced by ``str(value)``;
-        its other values, missing ones included, are kept as they are. The
-        popup already shows ``str(value)``, so its text does not change.
+        Looks at the ``object``, duration and interval columns the elements
+        will be given (the ``vdims`` columns when ``vdims`` is set, otherwise
+        every column but the geometry). A column holding values HoloViews
+        cannot draw, which would stop the drawing with an unclear error
+        (review findings R-17 and R-35), is returned with each such value
+        replaced by ``str(value)``; its other values, missing ones included,
+        are kept, except that a missing ``NaT`` becomes ``nan``. The popup
+        already shows ``str(value)``, so its text does not change.
+
+        A ``category`` column whose categories are durations or intervals
+        (from ``pd.cut``, say) keeps its type and order; its categories are
+        renamed to their text. A column with no values at all is left alone,
+        because it draws as it is; only one of interval type does not, and
+        becomes an ``object`` column of missing values.
+
+        A ``string`` column whose missing values are ``pd.NA`` becomes an
+        ``object`` column with ``nan`` in their place (R-50).
 
         Parameters
         ----------
@@ -839,17 +887,40 @@ class GVPlot(param.Parameterized):
         converted: dict[str, pd.Series] = {}
         for col in columns:
             series = frame[col]
-            if not isinstance(series, pd.Series) or series.dtype != object:
+            if not isinstance(series, pd.Series):
                 continue
-            if pd.api.types.infer_dtype(series, skipna=True) in self._DRAWABLE_INFERRED:
+            if isinstance(series.dtype, pd.CategoricalDtype):
+                names = series.cat.categories
+                if self._is_duration_or_interval(names.dtype) and series.notna().any():
+                    converted[col] = series.cat.rename_categories(
+                        [str(name) for name in names]
+                    )
+                continue
+            if (
+                isinstance(series.dtype, pd.StringDtype)
+                and series.dtype.na_value is pd.NA
+            ):
+                # HoloViews 1.21 cannot make a hover tooltip from ``pd.NA``.
+                if series.isna().any():
+                    text = series.astype(object)
+                    converted[col] = text.where(series.notna(), np.nan)
+                continue
+            if series.dtype == object:
+                inferred = pd.api.types.infer_dtype(series, skipna=True)
+                if inferred in self._DRAWABLE_INFERRED:
+                    continue
+            elif not self._is_duration_or_interval(series.dtype):
                 continue
             values = series.to_numpy(dtype=object, copy=True)
-            changed = False
+            changed = isinstance(series.dtype, pd.IntervalDtype)
             for position, value in enumerate(values):
                 if self._is_undrawable_value(value):
                     values[position] = str(value)
                     changed = True
             if changed:
+                # ``NaT`` as the first drawn value would make HoloViews give
+                # the text a date format in the tooltip.
+                values = [np.nan if value is pd.NaT else value for value in values]
                 converted[col] = pd.Series(values, index=series.index, dtype=object)
         return converted
 
@@ -953,8 +1024,10 @@ class GVPlot(param.Parameterized):
         4. leaves out lines and polygons, and parts of multi-part lines
            and polygons, that lie wholly outside the latitudes the map can
            show (``_off_map_rows``, R-25);
-        5. turns values HoloViews cannot draw in ``object`` columns into
-           text (``_text_for_undrawable_values``, R-17).
+        5. turns values HoloViews cannot draw into text: durations,
+           intervals, and awkward values in ``object`` columns
+           (``_text_for_undrawable_values``, R-17 and R-35). Missing
+           values of a ``string`` column become ``nan`` (R-50).
 
         The rows and parts left out in 2 and 4 are reported in one
         ``UserWarning`` that gives the count for each reason.
@@ -1080,14 +1153,13 @@ class GVPlot(param.Parameterized):
         """True if geodataframe contains more than one distinct geometry family.
 
         Multi* variants are grouped with their single-part counterpart
-        (e.g. MultiPoint → Point). Returns False if geodataframe is None or
-        contains only one geometry family.
+        (e.g. MultiPoint → Point). Missing geometries are ignored. Returns
+        False if geodataframe is None or contains only one geometry family.
         """
         if self.geodataframe is None:
             return False
-        families = self.geodataframe.geom_type.str.replace(
-            "Multi", "", regex=False
-        ).unique()
+        geom_type = self.geodataframe.geom_type.dropna()
+        families = geom_type.str.replace("Multi", "", regex=False).unique()
         return len(families) > 1
 
     @property
@@ -1096,17 +1168,11 @@ class GVPlot(param.Parameterized):
 
         A column qualifies if it has dtype 'category', or is a string column
         (``dtype='object'`` or ``pd.StringDtype``) with at most 20 unique
-        values. Non-string ``object`` columns are ignored.
+        values. Non-string ``object`` columns, and columns in which every
+        value is missing, are ignored.
         Returns False if geodataframe is None or no qualifying columns exist.
         """
-        if self.geodataframe is None:
-            return False
-        if len(self.geodataframe.select_dtypes(include="category").columns) > 0:
-            return True
-        return any(
-            self.geodataframe[col].nunique() <= 20
-            for col in self._string_columns(self.geodataframe)
-        )
+        return next(self._candidate_category_columns(), None) is not None
 
     @property
     def categories(self) -> list:
@@ -1114,19 +1180,12 @@ class GVPlot(param.Parameterized):
 
         A column qualifies if it has dtype 'category', or is a string column
         (``dtype='object'`` or ``pd.StringDtype``) with at most 20 unique
-        values. Non-string ``object`` columns are ignored. dtype 'category'
+        values. Non-string ``object`` columns, and columns in which every
+        value is missing, are ignored. dtype 'category'
         columns are listed first, followed by qualifying string columns.
         Returns an empty list if geodataframe is None or no qualifying columns exist.
         """
-        if self.geodataframe is None:
-            return []
-        cat_cols = list(self.geodataframe.select_dtypes(include="category").columns)
-        str_cols = [
-            col
-            for col in self._string_columns(self.geodataframe)
-            if self.geodataframe[col].nunique() <= 20
-        ]
-        return cat_cols + str_cols
+        return list(self._candidate_category_columns())
 
     @property
     def category_values(self) -> list:
@@ -1166,17 +1225,19 @@ class GVPlot(param.Parameterized):
         """Generate default hover tooltip tuples for GeoViews elements.
 
         When ``vdims`` are declared, tooltips are built from those dimension names
-        only. Otherwise all ``geodataframe`` columns are used, excluding geometry dtype
-        columns and ArcGIS-specific columns (``Shape_Length``, ``Shape_Area``).
+        only; ``vdims=[]`` gives none. Otherwise all ``geodataframe`` columns are
+        used, excluding geometry dtype columns and ArcGIS-specific columns
+        (``Shape_Length``, ``Shape_Area``).
 
         Returns
         -------
         list[tuple[str, str]]
             A list of ``(label, "@{column}")`` tuples suitable for passing to
-            ``opts(..., tooltips=...)``. Returns an empty list when neither
-            ``vdims`` nor ``geodataframe`` are available.
+            ``opts(..., tooltips=...)``. Returns an empty list for
+            ``vdims=[]``, and when neither ``vdims`` nor ``geodataframe`` are
+            available.
         """
-        if self.vdims:
+        if self.vdims is not None:
             return [
                 (v, self._tooltip_reference(v))
                 if isinstance(v, str)
@@ -1458,13 +1519,74 @@ class GVPlot(param.Parameterized):
         elements.insert(0, gv.WMTS(self.tile_url))
         return elements
 
-    def _reconcile_tooltips_with_vdims(self, geom_opts: dict) -> dict:
-        """Return ``geom_opts`` with ``hover_tooltips`` corrected to match ``vdims``.
+    @staticmethod
+    def _tooltip_columns_missing_from(
+        tooltips: list | tuple | str | None, names: list[str]
+    ) -> list[str]:
+        """Return the columns that *tooltips* names and *names* does not hold.
 
-        If both ``vdims`` and ``hover_tooltips`` are supplied and the tooltip
-        column references do not match the declared vdim names, the tooltips are
-        replaced with the vdims-derived set and a ``UserWarning`` is issued.
-        The overlay is still produced successfully.
+        Columns are found the way HoloViews and Bokeh read them: every
+        ``@name`` and ``@{name}`` in the reference of a ``(label,
+        reference)`` pair or in HTML text, number formats such as
+        ``@{val}{0.0}`` included; and a plain string entry without a ``$``,
+        which names one column, with or without the ``@``. ``$x`` and the
+        like name no column. Any other kind of value names none either; it
+        is left for HoloViews to accept or refuse.
+
+        Parameters
+        ----------
+        tooltips:
+            A ``hover_tooltips`` value: a list, HTML text or nothing.
+        names : list[str]
+            The column names that are allowed.
+
+        Returns
+        -------
+        list[str]
+            The missing names, each once, in the order they are named.
+        """
+        # A reference to an allowed column is recognised by its exact name,
+        # because a name may hold spaces or braces.
+        allowed = [
+            rf"@\{{{re.escape(name)}\}}|@{re.escape(name)}(?!\w)"
+            for name in sorted(names, key=len, reverse=True)
+        ]
+
+        def _in_text(text: str) -> list[str]:
+            if allowed:
+                text = re.sub("|".join(allowed), " ", text)
+            found = re.findall(r"@\{(.+?)\}|@(\w+)", text)
+            return [braced or bare for braced, bare in found]
+
+        missing: list[str] = []
+        if isinstance(tooltips, str):
+            missing = _in_text(tooltips)
+        elif isinstance(tooltips, (list, tuple)):
+            for entry in tooltips:
+                if isinstance(entry, (list, tuple)):
+                    for reference in entry[1:2]:
+                        if isinstance(reference, str):
+                            missing += _in_text(reference)
+                elif isinstance(entry, str):
+                    if "$" in entry:
+                        missing += _in_text(entry)
+                        continue
+                    braced = re.fullmatch(r"@\{(.+)\}", entry.strip())
+                    name = braced.group(1) if braced else entry.strip().lstrip("@")
+                    if name not in names and entry not in names:
+                        missing.append(name)
+        return list(dict.fromkeys(missing))
+
+    def _reconcile_tooltips_with_vdims(self, geom_opts: dict) -> dict:
+        """Return ``geom_opts`` with ``hover_tooltips`` that ``vdims`` allows.
+
+        With ``vdims`` set, the elements hold only those columns, so own
+        tooltips that name any other column cannot be shown. They are then
+        replaced as a whole with the tooltips made from ``vdims``, or
+        removed for ``vdims=[]``, and one ``UserWarning`` names the columns
+        that are missing from ``vdims``. Every other ``hover_tooltips``
+        value, an empty one included, is kept as given (see
+        ``_tooltip_columns_missing_from``).
 
         Parameters
         ----------
@@ -1475,71 +1597,58 @@ class GVPlot(param.Parameterized):
         -------
         dict
             Either the original dict (no change needed) or a shallow copy with
-            ``hover_tooltips`` replaced.
+            ``hover_tooltips`` replaced or removed.
         """
-        if not self.vdims or "hover_tooltips" not in geom_opts:
+        if self.vdims is None or "hover_tooltips" not in geom_opts:
             return geom_opts
-
-        vdim_names = [
-            v if isinstance(v, str) else (v[0] if isinstance(v, tuple) else v.name)
-            for v in self.vdims
-        ]
-
-        # HoloViews accepts (label, reference) tuples and plain strings; a
-        # plain string names a column, with or without the "@" prefix.
-        supplied_cols = []
-        for entry in geom_opts["hover_tooltips"]:
-            ref = entry if isinstance(entry, str) else entry[1]
-            # Spaces around the reference are allowed: the default tooltip
-            # for a ``Longitude`` or ``Latitude`` column ends with one
-            # (see ``_tooltip_reference``).
-            match = re.fullmatch(r"@\{(.+)\}|@(\w+)", ref.strip())
-            if match:
-                supplied_cols.append(match.group(1) or match.group(2))
-            elif isinstance(entry, str):
-                supplied_cols.append(entry)
-
-        if supplied_cols != vdim_names:
-            warnings.warn(
-                f"hover_tooltips column references {supplied_cols!r} do not match "
-                f"vdims {vdim_names!r}. Tooltips have been replaced to match vdims.",
-                UserWarning,
-                stacklevel=4,
-            )
-            corrected = [
-                (v, self._tooltip_reference(v))
-                if isinstance(v, str)
-                else (v[1], self._tooltip_reference(v[0]))
-                if isinstance(v, tuple)
-                else (v.label, self._tooltip_reference(v.name))
-                for v in self.vdims
-            ]
-            return {**geom_opts, "hover_tooltips": corrected}
-
-        return geom_opts
+        vdim_names = self._element_vdims()
+        missing = self._tooltip_columns_missing_from(
+            geom_opts["hover_tooltips"], vdim_names
+        )
+        if not missing:
+            return geom_opts
+        outcome = "replaced to match vdims" if vdim_names else "removed"
+        warnings.warn(
+            f"hover_tooltips column references {missing!r} do not match "
+            f"vdims {vdim_names!r}. Tooltips have been {outcome}.",
+            UserWarning,
+            stacklevel=4,
+        )
+        kept = {k: v for k, v in geom_opts.items() if k != "hover_tooltips"}
+        if vdim_names:
+            kept["hover_tooltips"] = self._build_default_tooltips()
+        return kept
 
     def _should_include_hover(self, user_opts: dict) -> bool:
         """Return True when hover should be injected for a geometry element.
 
         Returns False when:
-        - ``self.hover`` is False (global suppression), or
+        - ``self.hover`` is False (global suppression),
         - the user's opts contain a ``tools`` list that does not include ``"hover"``
-          (per-geometry suppression).
+          (per-geometry suppression), or
+        - ``vdims`` is an empty list, so there is nothing to show, unless the
+          user asked for hover: ``"hover"`` in their ``tools``, or
+          ``hover_tooltips`` of their own. *user_opts* must have been through
+          ``_reconcile_tooltips_with_vdims``, which leaves only tooltips that
+          name no column (such as ``$x``).
         """
         if not self.hover:
             return False
         user_tools = user_opts.get("tools")
-        return user_tools is None or "hover" in user_tools
+        if user_tools is not None:
+            return "hover" in user_tools
+        return self.vdims != [] or bool(user_opts.get("hover_tooltips"))
 
     def _should_include_popup(self, user_opts: dict) -> bool:
         """Return True when the popup tap tool should be injected for an element.
 
         Returns False when:
-        - ``self.popup`` is False (global suppression), or
+        - ``self.popup`` is False (global suppression),
+        - ``vdims`` is an empty list, so there is nothing to show, or
         - the user's opts contain a ``tools`` list that does not include ``"tap"``
           (per-geometry suppression).
         """
-        if not self.popup:
+        if not self.popup or self.vdims == []:
             return False
         user_tools = user_opts.get("tools")
         return user_tools is None or "tap" in user_tools
@@ -3097,6 +3206,10 @@ class GVPlot(param.Parameterized):
             col, values = self._resolve_category(category)
             self._assert_category_in_vdims(col)
         frame = self._prepared_frame()
+        if values and frame[col].dtype != self.geodataframe[col].dtype:
+            # The categories were durations or intervals and are text now
+            # (``_text_for_undrawable_values``), so their values must be too.
+            values = [str(value) for value in values]
         subsets = None if frame is None else self._geometry_subsets(frame)
         elements = self._build_overlay_elements(
             category=col, categories=values, subsets=subsets
@@ -3175,7 +3288,8 @@ class GVPlot(param.Parameterized):
         category:
             ``True`` (default) uses the active category column (``self.category``),
             which is the first ``dtype='category'`` column or the first
-            low-cardinality object column (≤ 20 unique values). A string names
+            low-cardinality object column (≤ 20 unique values), columns with
+            no values at all being skipped. A string names
             an explicit column to use; the column must meet the same criteria.
 
         Returns
